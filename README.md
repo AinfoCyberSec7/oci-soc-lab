@@ -107,7 +107,7 @@ week4/n8n/docker-compose.yml         # n8n: private IP only, no public API, host
 week4/n8n-import-elastic-cred.sh     # puts the Elastic key into n8n's encrypted store via pipes only
 week4/ti-allowlist.sh                # marks own IPs that must never be sent to threat-intel providers
 week4/import-workflow.sh             # imports workflows; inserts the Telegram chat ID only on the server
-week4/workflows/*.json               # enrichment, malware-drop alert, weekly report, error alert
+week4/workflows/*.json               # enrichment, malware-drop alert, daily digest, weekly report, error alert
 week4/verify-week4.sh                # read-only end-to-end check (run from the Mac)
 ```
 
@@ -380,14 +380,15 @@ scp -r week3 lab-core:~/soc-lab/ && ssh lab-core 'bash ~/soc-lab/week3/import-da
  n8n  10.10.1.129:5678 (private, HTTPS, 2FA)  ── only attacker IPs + hashes ─► AbuseIPDB · GreyNoise · AlienVault OTX · VirusTotal
         │
         ├─► honeypot-ti   one cached verdict per IP / hash (reputation, country, malware family)
-        ├─► Telegram      instant alert on every malware drop · weekly threat report · workflow failures
+        ├─► Telegram      alert on each NEW malware file · daily digest · weekly report · workflow failures
         └─► honeypot-reports   weekly reports kept in Elastic
 ```
 
 | Workflow | Runs | What it does |
 |---|---|---|
 | **TI - Enrich attacker IPs and malware hashes** | every 15 min | Top attacker IPs (24 h) and dropped-file hashes (30 d) → skip allowlisted and recently checked → AbuseIPDB, GreyNoise (keyless community lookup), OTX for IPs; VirusTotal, OTX for hashes → verdict (`malicious`, `suspicious`, `benign-scanner`, `low`, `unknown`) written to `honeypot-ti`. At most 10 IPs and 3 hashes per run, inside the free-tier limits; failed lookups retry after a day |
-| **SOC - Malware drop alert (Telegram)** | every 2 min | New file drops since the last run (by ingest time, so late events are not missed) → one message per file with VirusTotal detections and family, attacker reputation and the exact `investigate.sh` command. The same file again within 6 h is counted, not re-sent |
+| **SOC - Malware drop alert (Telegram)** | every 2 min | New file drops (by ingest time, so late events are not missed). **Each file alerts once, ever** (remembered 90 days); harmless files (known to VirusTotal, 0 detections) never alert. Live VirusTotal and AbuseIPDB lookups in the alert itself; files VirusTotal has never seen are flagged as new samples; files named like system processes (`sshd`, `kworker`...) are flagged as masquerading (T1036.005). At most 3 new files per run, the rest queued |
+| **SOC - Daily digest (Telegram)** | daily 07:05 UTC | Last 24 h: activity and trend, newly enriched attacker IPs and countries, top attackers, and every malware file seen (repeats included) with family and detections |
 | **SOC - Weekly threat report (Telegram)** | Mondays 07:00 UTC | Activity and trend vs the previous week, verdicts, countries, malware families, top attackers, passwords and commands, alerts per rule. Sent to Telegram and stored in `honeypot-reports` |
 | **SOC - Workflow error alert** | on any failure | Names the workflow, the node and the error |
 
@@ -403,6 +404,7 @@ scp -r week3 lab-core:~/soc-lab/ && ssh lab-core 'bash ~/soc-lab/week3/import-da
 | Data minimisation | Only attacker IPs and hashes leave the lab, never samples. Own addresses are allowlisted and never looked up. The Telegram chat ID is inserted at import time and never stored in Git |
 | Safe output | Attacker strings are HTML-escaped and stripped of control characters; IPs and URLs defanged in every message |
 | Failure-tolerant lookups | Every external lookup continues on error (timeouts, dropped connections, 4xx/5xx), with per-service time limits. A failed source is recorded on that one indicator and retried the next day; the run still writes everything the other sources returned |
+| Alert fatigue | Alert on what is new and detected, summarise the rest: repeats of known malware moved from instant alerts to the daily digest (the same Mirai loader set had been re-alerted every 6 h) |
 | Lean execution history | Successful scheduled runs are not stored (results live in Elastic); failures and manual tests are kept in full for 7 days |
 
 **First results:** every enriched attacker IP so far came back `malicious` (AbuseIPDB score 100, often thousands of reports, mostly hosting providers), and the six captured files resolved into two campaigns:
@@ -425,8 +427,8 @@ ssh lab-core 'bash ~/soc-lab/week4/n8n-import-elastic-cred.sh'
 #         "TI - AlienVault OTX" (X-OTX-API-KEY); credential type "Telegram API" for the bot
 grep '^admin_cidr' terraform.tfvars | cut -d'"' -f2 | cut -d/ -f1 | ssh lab-core 'bash ~/soc-lab/week4/ti-allowlist.sh'
 read -rs "CID?Telegram chat ID: "; echo
-printf '%s\n' "$CID" | ssh lab-core 'bash ~/soc-lab/week4/import-workflow.sh week4/workflows/soc-error-alert.json week4/workflows/soc-malware-alert.json week4/workflows/soc-weekly-report.json week4/workflows/ti-enrich.json'; unset CID
-# n8n UI: publish all four workflows (n8n 2.x: the error-alert workflow only fires from a published version)
+printf '%s\n' "$CID" | ssh lab-core 'bash ~/soc-lab/week4/import-workflow.sh week4/workflows/soc-error-alert.json week4/workflows/soc-malware-alert.json week4/workflows/soc-daily-digest.json week4/workflows/soc-weekly-report.json week4/workflows/ti-enrich.json'; unset CID
+# n8n UI: publish all five workflows (n8n 2.x: the error-alert workflow only fires from a published version)
 bash week4/verify-week4.sh
 ```
 

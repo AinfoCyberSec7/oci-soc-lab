@@ -1,0 +1,293 @@
+{
+ "id": "socDailyDigest01",
+ "name": "SOC - Daily digest (Telegram)",
+ "active": false,
+ "nodes": [
+  {
+   "parameters": {},
+   "name": "Manual run",
+   "type": "n8n-nodes-base.manualTrigger",
+   "typeVersion": 1,
+   "position": [
+    0,
+    120
+   ],
+   "id": "d01"
+  },
+  {
+   "parameters": {
+    "rule": {
+     "interval": [
+      {
+       "field": "days",
+       "daysInterval": 1,
+       "triggerAtHour": 7,
+       "triggerAtMinute": 5
+      }
+     ]
+    }
+   },
+   "name": "Daily 07:05 UTC",
+   "type": "n8n-nodes-base.scheduleTrigger",
+   "typeVersion": 1.2,
+   "position": [
+    0,
+    320
+   ],
+   "id": "d02"
+  },
+  {
+   "parameters": {
+    "method": "POST",
+    "url": "https://10.10.1.129:9200/logs-cowrie-*/_search",
+    "authentication": "genericCredentialType",
+    "genericAuthType": "httpHeaderAuth",
+    "sendHeaders": true,
+    "headerParameters": {
+     "parameters": [
+      {
+       "name": "Accept",
+       "value": "application/json"
+      }
+     ]
+    },
+    "sendBody": true,
+    "specifyBody": "json",
+    "jsonBody": "{\"size\": 0, \"query\": {\"range\": {\"@timestamp\": {\"gte\": \"now-48h\", \"lt\": \"now\"}}}, \"aggs\": {\"d\": {\"filter\": {\"range\": {\"@timestamp\": {\"gte\": \"now-24h\", \"lt\": \"now\"}}}, \"aggs\": {\"ips\": {\"cardinality\": {\"field\": \"source.ip\"}}, \"sessions\": {\"cardinality\": {\"field\": \"cowrie.session\"}}, \"logins\": {\"filter\": {\"term\": {\"event.action\": \"cowrie.login.success\"}}}, \"cmds\": {\"filter\": {\"term\": {\"event.action\": \"cowrie.command.input\"}}}, \"topip\": {\"terms\": {\"field\": \"source.ip\", \"size\": 3}}, \"files\": {\"filter\": {\"terms\": {\"event.action\": [\"cowrie.session.file_download\", \"cowrie.session.file_upload\"]}}, \"aggs\": {\"h\": {\"terms\": {\"field\": \"cowrie.shasum\", \"size\": 25}, \"aggs\": {\"n\": {\"terms\": {\"field\": \"cowrie.filename\", \"size\": 1}}, \"u\": {\"terms\": {\"field\": \"cowrie.url\", \"size\": 1}}, \"ip\": {\"cardinality\": {\"field\": \"source.ip\"}}}}}}}}, \"prev\": {\"filter\": {\"range\": {\"@timestamp\": {\"gte\": \"now-48h\", \"lt\": \"now-24h\"}}}}}}",
+    "options": {
+     "timeout": 30000
+    }
+   },
+   "name": "ES - last 24 hours",
+   "type": "n8n-nodes-base.httpRequest",
+   "typeVersion": 4.2,
+   "position": [
+    260,
+    220
+   ],
+   "id": "d03",
+   "credentials": {
+    "httpHeaderAuth": {
+     "id": "elasticTiKey0001",
+     "name": "Elastic - n8n threat-intel key (read honeypot, write TI)"
+    }
+   }
+  },
+  {
+   "parameters": {
+    "jsCode": "const b = $input.first().json.aggregations?.d?.files?.h?.buckets ?? [];\nreturn [{ json: { ids: b.length ? b.map(x => 'sha256:' + x.key) : ['sha256:none'], newIps: 'x' } }];"
+   },
+   "name": "Hash list",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    520,
+    220
+   ],
+   "id": "d04"
+  },
+  {
+   "parameters": {
+    "method": "POST",
+    "url": "https://10.10.1.129:9200/honeypot-ti/_mget",
+    "authentication": "genericCredentialType",
+    "genericAuthType": "httpHeaderAuth",
+    "sendHeaders": true,
+    "headerParameters": {
+     "parameters": [
+      {
+       "name": "Accept",
+       "value": "application/json"
+      }
+     ]
+    },
+    "sendBody": true,
+    "specifyBody": "json",
+    "jsonBody": "={{ JSON.stringify({ ids: $json.ids }) }}",
+    "options": {
+     "timeout": 30000
+    }
+   },
+   "name": "ES - verdicts for those files",
+   "type": "n8n-nodes-base.httpRequest",
+   "typeVersion": 4.2,
+   "position": [
+    780,
+    220
+   ],
+   "id": "d05",
+   "credentials": {
+    "httpHeaderAuth": {
+     "id": "elasticTiKey0001",
+     "name": "Elastic - n8n threat-intel key (read honeypot, write TI)"
+    }
+   }
+  },
+  {
+   "parameters": {
+    "method": "POST",
+    "url": "https://10.10.1.129:9200/honeypot-ti/_search",
+    "authentication": "genericCredentialType",
+    "genericAuthType": "httpHeaderAuth",
+    "sendHeaders": true,
+    "headerParameters": {
+     "parameters": [
+      {
+       "name": "Accept",
+       "value": "application/json"
+      }
+     ]
+    },
+    "sendBody": true,
+    "specifyBody": "json",
+    "jsonBody": "{\"size\": 0, \"query\": {\"bool\": {\"filter\": [{\"term\": {\"indicator_type\": \"ip\"}}, {\"range\": {\"first_seen\": {\"gte\": \"now-24h\"}}}], \"must_not\": [{\"term\": {\"verdict\": \"allowlist\"}}]}}, \"aggs\": {\"v\": {\"terms\": {\"field\": \"verdict\", \"size\": 6}}, \"c\": {\"terms\": {\"field\": \"abuseipdb.country\", \"size\": 4}}}}",
+    "options": {
+     "timeout": 30000
+    }
+   },
+   "name": "ES - new attacker IPs (24 h)",
+   "type": "n8n-nodes-base.httpRequest",
+   "typeVersion": 4.2,
+   "position": [
+    1040,
+    220
+   ],
+   "id": "d06",
+   "credentials": {
+    "httpHeaderAuth": {
+     "id": "elasticTiKey0001",
+     "name": "Elastic - n8n threat-intel key (read honeypot, write TI)"
+    }
+   }
+  },
+  {
+   "parameters": {
+    "jsCode": "const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');\nconst clean = s => String(s ?? '').replace(/[\\u0000-\\u001f\\u007f]/g,'\u00b7');\nconst defangIp = ip => String(ip ?? '').replace(/\\./g,'[.]');\nconst defangUrl = u => clean(u).replace(/^http/i,'hxxp').replace(/\\./g,'[.]');\nconst nolink = s => clean(s).replace(/:\\/\\//g,'[://]');\nconst n = x => Number(x ?? 0).toLocaleString('en-US');\n// one short message a day: activity, new attackers, and every malware file seen in the last 24 h (repeats included)\nconst S = $('ES - last 24 hours').first().json.aggregations, docs = $('ES - verdicts for those files').first().json.docs ?? [], T = $input.first().json.aggregations;\nconst d = S.d, prev = S.prev.doc_count, ti = {}; for (const x of docs) if (x.found) ti[x._id.slice(7)] = x._source;\nconst trend = prev ? ` (${d.doc_count >= prev ? '+' : ''}${Math.round((d.doc_count - prev) / prev * 100)}% vs the day before)` : '';\nconst files = d.files.h.buckets.map(b => {\n  const t = ti[b.key], v = t?.virustotal, fam = v?.family ?? (v?.known === false ? 'unknown to VirusTotal' : v ? (v.malicious ? 'no family label' : 'harmless (0 detections)') : 'not enriched yet');\n  const name = clean(b.n.buckets[0]?.key ?? b.u.buckets[0]?.key ?? '').split('/').pop().slice(0, 24) || b.key.slice(0, 12);\n  return { fam, verdict: t?.verdict ?? '?', line: `  ${b.doc_count}\u00d7 <code>${esc(name)}</code> \u00b7 ${esc(fam)}${v?.malicious ? ` (${v.malicious} engines)` : ''} \u00b7 ${b.ip.value} IP${b.ip.value > 1 ? 's' : ''}` };\n});\nconst mal = files.filter(f => f.verdict === 'malicious' || f.verdict === 'suspicious');\nconst fams = [...new Set(mal.map(f => f.fam.split('/')[0]))].join(', ') || '-';\nconst v = T.v.buckets.map(b => `${esc(b.key)} ${n(b.doc_count)}`).join(' \u00b7 ') || 'none';\nconst text = [\n  `\ud83d\udcc5 <b>Daily honeypot digest</b> \u00b7 <i>last 24 h to ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC</i>`, '',\n  `<b>Activity</b>: ${n(d.doc_count)} events${trend} \u00b7 ${n(d.ips.value)} attacker IPs \u00b7 ${n(d.sessions.value)} sessions`,\n  `<b>Got in</b>: ${n(d.logins.doc_count)} fake-shell logins \u00b7 ${n(d.cmds.doc_count)} commands`,\n  `<b>New attacker IPs enriched</b>: ${v}`,\n  `<b>Top countries (new IPs)</b>: ${T.c.buckets.map(b => `${esc(b.key)} ${b.doc_count}`).join(', ') || '-'}`,\n  `<b>Top attackers</b>: ${d.topip.buckets.map(b => `<code>${defangIp(b.key)}</code> ${n(b.doc_count)}`).join(' \u00b7 ') || '-'}`, '',\n  `<b>Malware files (${files.length}, ${mal.length} malicious/suspicious)</b> \u00b7 families: ${esc(fams)}`,\n  files.length ? files.slice(0, 15).map(f => f.line).join('\\n') : '  none',\n  files.length > 15 ? `  +${files.length - 15} more (see the dashboard)` : '',\n].filter(x => x !== '').join('\\n').slice(0, 4000);\nreturn [{ json: { text } }];"
+   },
+   "name": "Compose digest",
+   "type": "n8n-nodes-base.code",
+   "typeVersion": 2,
+   "position": [
+    1300,
+    220
+   ],
+   "id": "d07"
+  },
+  {
+   "parameters": {
+    "chatId": "__TELEGRAM_CHAT_ID__",
+    "text": "={{ $json.text }}",
+    "additionalFields": {
+     "appendAttribution": false,
+     "parse_mode": "HTML",
+     "disable_web_page_preview": true
+    }
+   },
+   "name": "Telegram - send digest",
+   "type": "n8n-nodes-base.telegram",
+   "typeVersion": 1.2,
+   "position": [
+    1560,
+    220
+   ],
+   "id": "d08",
+   "credentials": {
+    "telegramApi": {
+     "id": "GQVOlgrU8ksoJLZh",
+     "name": "Telegram account"
+    }
+   }
+  }
+ ],
+ "connections": {
+  "Manual run": {
+   "main": [
+    [
+     {
+      "node": "ES - last 24 hours",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Daily 07:05 UTC": {
+   "main": [
+    [
+     {
+      "node": "ES - last 24 hours",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "ES - last 24 hours": {
+   "main": [
+    [
+     {
+      "node": "Hash list",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Hash list": {
+   "main": [
+    [
+     {
+      "node": "ES - verdicts for those files",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "ES - verdicts for those files": {
+   "main": [
+    [
+     {
+      "node": "ES - new attacker IPs (24 h)",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "ES - new attacker IPs (24 h)": {
+   "main": [
+    [
+     {
+      "node": "Compose digest",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  },
+  "Compose digest": {
+   "main": [
+    [
+     {
+      "node": "Telegram - send digest",
+      "type": "main",
+      "index": 0
+     }
+    ]
+   ]
+  }
+ },
+ "settings": {
+  "executionOrder": "v1",
+  "timezone": "UTC",
+  "saveManualExecutions": true,
+  "callerPolicy": "workflowsFromSameOwner",
+  "errorWorkflow": "socErrorAlert001",
+  "saveDataSuccessExecution": "none",
+  "saveDataErrorExecution": "all",
+  "saveExecutionProgress": false
+ },
+ "pinData": {},
+ "tags": []
+}
