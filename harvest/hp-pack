@@ -1,0 +1,39 @@
+#!/bin/bash
+# Honeypot side of the research harvest: forced command for user "archpack" (no shell, no other use).
+# Installed to /usr/local/sbin/hp-pack by:  bash harvest/h4-setup.sh honeypot
+#   SSH_ORIGINAL_COMMAND  "ping" | "pack tty" | "pack downloads"
+#   stdin                 one sha256 file name per line (session recordings or malware samples)
+#   stdout                tar.zst of those files, ENCRYPTED with the archive public key (age)
+#   stderr                "missing <sha256>" per name not on disk, then "packed N missing M"
+# Malware samples therefore never leave the honeypot unencrypted. Nothing is executed or opened.
+set -euo pipefail
+export LC_ALL=C
+BASE=/srv/cowrie/var/lib/cowrie
+REC=/etc/hp-pack/recipient.txt
+
+case "${SSH_ORIGINAL_COMMAND:-}" in
+  ping)             echo "hp-pack ok, age $(age --version), zstd $(zstd -q -V | sed 's/.*v\([0-9.]*\).*/\1/')"; exit 0 ;;
+  "pack tty")       KIND=tty ;;
+  "pack downloads") KIND=downloads ;;
+  *)                echo "denied" >&2; exit 2 ;;
+esac
+
+L=$(mktemp); trap 'rm -f "$L"' EXIT
+n=0; m=0
+while IFS= read -r h; do
+  [[ "$h" =~ ^[0-9a-f]{64}$ ]] || { echo "bad-name" >&2; exit 3; }
+  if [ -f "$BASE/$KIND/$h" ]; then printf '%s\0' "$h" >> "$L"; n=$((n + 1))
+  else echo "missing $h" >&2; m=$((m + 1)); fi
+  [ $((n + m)) -le 50000 ] || { echo "too-many" >&2; exit 3; }
+done
+
+# per-file checksums computed here, at the source, and packed with the files: Cowrie names samples
+# by their SHA-256 but recordings by session, so this is what proves each file intact after restore
+TD=$(mktemp -d); trap 'rm -f "$L"; rm -rf "$TD"' EXIT
+( cd "$BASE/$KIND" && xargs -0 -r sha256sum -- < "$L" ) > "$TD/SHA256SUMS"
+
+# low priority and modest compression: the honeypot is a 1 GB micro VM and Cowrie comes first
+tar --owner=0 --group=0 --numeric-owner -cf - -C "$TD" SHA256SUMS -C "$BASE/$KIND" --null -T "$L" \
+  | nice -n 19 zstd -q -12 -T1 \
+  | age -R "$REC"
+echo "packed $n missing $m" >&2

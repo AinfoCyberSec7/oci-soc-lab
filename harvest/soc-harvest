@@ -1,0 +1,215 @@
+#!/bin/bash
+# Daily research archive for the Honeypot-to-SOC lab. Runs on core-arm as user "socarchive"
+# (systemd soc-harvest.timer, every day at 00:20 UTC). Installed by harvest/h4-setup.sh.
+#
+#   soc-harvest            archive every finished UTC day not archived yet (the first run = backfill)
+#   soc-harvest dry DAY    build DAY's bundle and show what it holds; uploads and changes nothing
+#   soc-harvest one DAY    archive just DAY (the first real test)
+#   soc-harvest status     what is archived where, space used against the caps
+#
+# Per day, two objects go to BOTH Oracle Object Storage and Backblaze B2:
+#   core/YYYY/MM/DAY.core.tar.age  events (raw Cowrie JSON), threat-intel verdicts, alerts, reports, manifest
+#   bulk/YYYY/MM/DAY.bulk.tar      session recordings + NEW malware samples, each packed and encrypted
+#                                  ON THE HONEYPOT, so samples never exist unencrypted anywhere else
+# Everything is encrypted with the archive PUBLIC key; only the passphrase-protected key on the Mac
+# can open it. Uploads are write-only (no read/overwrite/delete). Caps keep both clouds inside the
+# free tier and leave Oracle space for other projects: bulk stops first, core keeps a reserve.
+set -euo pipefail
+umask 077
+export LC_ALL=C TZ=UTC
+
+CONF=${SOC_CONF:-/etc/soc-archive/harvest.conf}
+. "$CONF"
+S=${SOC_STATE:-/var/lib/soc-archive}
+BIN=${SOC_BIN:-/opt/soc-archive/bin}
+OCI=${SOC_OCI:-/opt/soc-archive/venv/bin/oci}
+LOG=${SOC_LOG:-/var/log/honeypot/cowrie}
+REC=${SOC_REC:-/etc/soc-archive/recipient.txt}
+SSHDIR=${SOC_SSH:-/etc/soc-archive/ssh}
+LEDGER=$S/ledger.tsv      # day  part  dest  bytes  sha256  uploaded-utc   (bytes 0 + "cap" = skipped by cap)
+SAMPLES=$S/samples.txt    # sha256 of every malware sample already archived (each is uploaded once, ever)
+VERSION=2   # 2: bulk packages carry SHA256SUMS made on the honeypot
+mkdir -p "$S/outbox" "$S/done" "$S/work"
+touch "$LEDGER" "$SAMPLES"
+
+say() { echo "$(date -u +%H:%M:%S) $*"; }
+hp() { ssh -i "$SSHDIR/id_ed25519" -p "$HP_PORT" -o IdentitiesOnly=yes -o BatchMode=yes \
+         -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$SSHDIR/known_hosts" -o ConnectTimeout=15 \
+         "archpack@$HP_IP" "$@"; }
+used() { awk -F'\t' -v d="$1" '$3==d{s+=$4} END{printf "%d", s+0}' "$LEDGER"; }
+have() { awk -F'\t' -v a="$1" -v b="$2" -v c="$3" '$1==a && $2==b && $3==c {f=1} END{exit !f}' "$LEDGER"; }
+gib()  { awk -v b="$1" 'BEGIN{printf "%.2f GB", b/1073741824}'; }
+objname() { [ "$2" = core ] && echo "core/${1:0:4}/${1:5:2}/$1.core.tar.age" || echo "bulk/${1:0:4}/${1:5:2}/$1.bulk.tar"; }
+
+# ---------------------------------------------------------------- build one day into $2
+build() {
+  local d=$1 out=$2 next today W
+  next=$(date -d "$d +1 day" +%F); today=$(date +%F)
+  W=$(mktemp -d "$S/work/$d.XXXX")
+  # Cowrie's file for day D holds D's events; a few around midnight can sit in the next file
+  local src=() f
+  for f in "$LOG/cowrie.json.$d" "$( [ "$next" = "$today" ] && echo "$LOG/cowrie.json" || echo "$LOG/cowrie.json.$next")"; do
+    [ -f "$f" ] && src+=("$f")
+  done
+  # the day is complete only when the logs already reach past midnight (else: try again next run).
+  # After 3 days a day is archived as it is (e.g. honeypot down all day: an empty but documented day).
+  local last=""
+  [ ${#src[@]} -gt 0 ] && last=$(tail -n 1 "${src[-1]}" | grep -oE '"timestamp": ?"[0-9-]{10}' | grep -oE '[0-9-]{10}$' || true)
+  if [[ ! "$last" > "$d" ]] && [ "$(date -d "$d +3 days" +%F)" \> "$today" ]; then
+    say "$d: logs do not reach past midnight yet - will retry next run"; rm -rf "$W"; return 3
+  fi
+
+  : > "$W/events.json"
+  [ ${#src[@]} -eq 0 ] || grep -hE "\"timestamp\": ?\"$d" "${src[@]}" > "$W/events.json" || true
+  jq -rR 'fromjson? | select(.eventid=="cowrie.log.closed") | .ttylog // empty' "$W/events.json" \
+    | sed 's#.*/##' | grep -E '^[0-9a-f]{64}$' | sort -u > "$W/tty.list" || true
+  jq -rR 'fromjson? | select(.eventid=="cowrie.session.file_download" or .eventid=="cowrie.session.file_upload") | .shasum // empty' \
+    "$W/events.json" | grep -E '^[0-9a-f]{64}$' | sort -u > "$W/samples.all" || true
+  sort -u "$SAMPLES" | comm -23 "$W/samples.all" - > "$W/samples.new"
+
+  python3 "$BIN/es_export.py" honeypot-ti last_checked "$d" > "$W/ti.ndjson"
+  python3 "$BIN/es_export.py" .alerts-security.alerts-default @timestamp "$d" > "$W/alerts.ndjson"
+  python3 "$BIN/es_export.py" honeypot-reports @timestamp "$d" > "$W/reports.ndjson"
+
+  # bulk: packed + encrypted on the honeypot; core-arm only ever sees ciphertext
+  local bulk=() kind list
+  for kind in tty downloads; do
+    list=$W/tty.list; [ $kind = downloads ] && list=$W/samples.new
+    [ -s "$list" ] || continue
+    hp "pack $kind" < "$list" > "$W/$kind.tar.zst.age" 2> "$W/$kind.err"
+    grep -oE '^missing [0-9a-f]{64}$' "$W/$kind.err" | cut -d' ' -f2 > "$W/$kind.missing" || true
+    bulk+=("$kind.tar.zst.age")
+  done
+
+  for f in events.json ti.ndjson alerts.ndjson reports.ndjson; do nice -n 19 zstd -q -19 -T2 "$W/$f" -o "$W/$f.zst"; done
+  local m=$W/manifest.json
+  jq -n --arg day "$d" --arg created "$(date -u +%FT%TZ)" --argjson v "$VERSION" \
+    --arg agev "$(age --version)" --arg zv "$(zstd -q -V | sed 's/.*v\([0-9.]*\).*/\1/')" \
+    --argjson ev "$(wc -l < "$W/events.json")" --argjson ti "$(wc -l < "$W/ti.ndjson")" \
+    --argjson al "$(wc -l < "$W/alerts.ndjson")" --argjson rp "$(wc -l < "$W/reports.ndjson")" \
+    --rawfile tty "$W/tty.list" --rawfile snew "$W/samples.new" --rawfile sall "$W/samples.all" \
+    --rawfile tmiss "$( [ -f "$W/tty.missing" ] && echo "$W/tty.missing" || echo /dev/null)" \
+    --rawfile smiss "$( [ -f "$W/downloads.missing" ] && echo "$W/downloads.missing" || echo /dev/null)" \
+    --arg files "$(cd "$W" && sha256sum events.json.zst ti.ndjson.zst alerts.ndjson.zst reports.ndjson.zst "${bulk[@]}")" \
+    'def lines: split("\n") | map(select(length>0));
+     {schema: "soc-lab-research-archive", version: $v, day: $day, timezone: "UTC", created: $created,
+      sensor: "Cowrie SSH/Telnet honeypot, Oracle Cloud eu-frankfurt-1 (isolated VCN)",
+      collected_on: "core-arm", source_of_truth: "raw Cowrie JSON lines, unmodified",
+      counts: {events: $ev, threat_intel: $ti, alerts: $al, reports: $rp,
+               recordings: ($tty|lines|length), recordings_missing: ($tmiss|lines|length),
+               samples_seen: ($sall|lines|length), samples_new: ($snew|lines|length), samples_missing: ($smiss|lines|length)},
+      recordings: ($tty|lines), samples_seen: ($sall|lines), samples_new: ($snew|lines),
+      missing: {recordings: ($tmiss|lines), samples: ($smiss|lines)},
+      notes: ["threat_intel = verdicts whose last check fell on this day (state at export time)",
+              "bulk parts are tar.zst encrypted on the honeypot; each holds SHA256SUMS computed there (samples are also named by their SHA-256)"],
+      tools: {age: $agev, zstd: $zv},
+      files: ($files|lines|map(split("  ")|{sha256: .[0], name: .[1]}))}' > "$m"
+
+  tar -C "$W" -cf - manifest.json events.json.zst ti.ndjson.zst alerts.ndjson.zst reports.ndjson.zst \
+    | age -R "$REC" > "$out/$d.core.tar.age"
+  local parts=core
+  if [ ${#bulk[@]} -gt 0 ]; then
+    tar -C "$W" -cf "$out/$d.bulk.tar" "${bulk[@]}"
+    parts="core bulk"
+  fi
+  # only samples actually packed count as archived (a missing one is tried again if seen later)
+  if [ -f "$W/downloads.missing" ]; then sort -u "$W/downloads.missing" | comm -23 "$W/samples.new" - > "$out/$d.newsamples"
+  else cp "$W/samples.new" "$out/$d.newsamples"; fi
+  jq -r '"events \(.counts.events), recordings \(.counts.recordings) (missing \(.counts.recordings_missing)), samples seen \(.counts.samples_seen) / new \(.counts.samples_new) (missing \(.counts.samples_missing)), threat-intel \(.counts.threat_intel), alerts \(.counts.alerts), reports \(.counts.reports)"' "$m" > "$out/$d.summary"
+  echo "$parts" > "$out/$d.parts"    # written last: a day counts as built only when everything is there
+  rm -rf "$W"
+}
+# build in a subshell with -e really active (bash ignores -e inside functions called from if/||/&&)
+# returns 0 built, 3 = not ready yet (retry next run), anything else = error
+try_build() { set +e; ( set -e; build "$1" "$2" ); BRC=$?; set -e; }
+
+# ---------------------------------------------------------------- upload one built day
+put_oci() {
+  "$OCI" os object put --auth instance_principal --namespace-name "$OCI_NAMESPACE" --bucket-name "$OCI_BUCKET" \
+    --name "$2" --file "$1" --no-overwrite --no-multipart --content-type application/octet-stream >/dev/null 2>"$S/work/oci.err" || true
+  local got
+  got=$("$OCI" os object head --auth instance_principal --namespace-name "$OCI_NAMESPACE" --bucket-name "$OCI_BUCKET" \
+         --name "$2" 2>/dev/null | jq -r '."content-length" // empty' || true)
+  [ "$got" = "$(stat -c %s "$1")" ]
+}
+put_b2() { python3 "$BIN/b2_upload.py" put "$1" "$2" 2>"$S/work/b2.err" | grep -q "^ok $(stat -c %s "$1") "; }
+
+upload() {
+  local d=$1 part f obj size sha dest cap limit ok_all=1 bulk_sent=0
+  for part in $(cat "$S/outbox/$d.parts"); do
+    f=$S/outbox/$d.$part.tar; [ $part = core ] && f=$f.age
+    obj=$(objname "$d" "$part"); size=$(stat -c %s "$f"); sha=$(sha256sum "$f" | cut -c1-64)
+    for dest in oci b2; do
+      have "$d" "$part" "$dest" && { [ $part = bulk ] && grep -qP "^$d\tbulk\t$dest\t[1-9]" "$LEDGER" && bulk_sent=1; continue; }
+      cap=$OCI_CAP; [ $dest = b2 ] && cap=$B2_CAP
+      limit=$cap; [ $part = bulk ] && limit=$((cap - CORE_RESERVE))
+      if [ $(( $(used $dest) + size )) -gt "$limit" ]; then
+        printf '%s\t%s\t%s\t0\tcap\t%s\n' "$d" "$part" "$dest" "$(date -u +%FT%TZ)" >> "$LEDGER"
+        say "$d $part -> $dest: SKIPPED, cap reached ($(gib "$(used $dest)") of $(gib "$cap"))"; continue
+      fi
+      if put_$dest "$f" "$obj"; then
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$d" "$part" "$dest" "$size" "$sha" "$(date -u +%FT%TZ)" >> "$LEDGER"
+        [ $part = bulk ] && bulk_sent=1
+        say "$d $part -> $dest: ok ($(numfmt --to=iec "$size"))"
+      else
+        ok_all=0; say "$d $part -> $dest: FAILED ($(head -c 160 "$S/work/$dest.err" | tr '\n' ' ')) - retried next run"
+      fi
+    done
+  done
+  [ $ok_all = 1 ] || return 1
+  [ $bulk_sent = 1 ] && sort -u "$SAMPLES" "$S/outbox/$d.newsamples" -o "$SAMPLES"
+  cp "$S/outbox/$d.summary" "$S/done/$d"
+  rm -f "$S/outbox/$d".*
+}
+
+status() {
+  local dest cap u
+  echo "archived days: $(ls "$S/done" | wc -l)   first: $(ls "$S/done" | head -1)   last: $(ls "$S/done" | tail -1)   pending retry: $(ls "$S/outbox" | grep -c '\.parts$' || true)"
+  for dest in oci b2; do
+    cap=$OCI_CAP; [ $dest = b2 ] && cap=$B2_CAP; u=$(used $dest)
+    echo "$dest: $(gib "$u") of $(gib "$cap") ($((u * 100 / cap))%)  objects $(awk -F'\t' -v d=$dest '$3==d && $4>0' "$LEDGER" | wc -l)  cap-skipped $(awk -F'\t' -v d=$dest '$3==d && $5=="cap"' "$LEDGER" | wc -l)$( [ $((u * 100 / cap)) -ge 80 ] && echo '  WARNING: over 80%')"
+  done
+  echo "malware samples archived: $(wc -l < "$SAMPLES")"
+}
+
+# ---------------------------------------------------------------- main
+if [ "${1:-run}" != status ]; then
+  exec 9> "$S/.lock"; flock -n 9 || { echo "another harvest is running"; exit 0; }
+  rm -rf "${S:?}/work/"*   # leftovers of an interrupted run
+fi
+case "${1:-run}" in
+  dry)
+    [[ "${2:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "usage: soc-harvest dry YYYY-MM-DD"; exit 1; }
+    O=$(mktemp -d "$S/work/dry.XXXX"); trap 'rm -rf "$O"' EXIT
+    try_build "$2" "$O"; [ $BRC = 0 ] || { [ $BRC = 3 ] && exit 0; echo "$2: build FAILED"; exit 1; }
+    echo "$2: $(cat "$O/$2.summary")"
+    for p in $(cat "$O/$2.parts"); do f=$O/$2.$p.tar; [ $p = core ] && f=$f.age
+      echo "  would upload $(objname "$2" $p)  $(numfmt --to=iec "$(stat -c %s "$f")")"; done
+    echo "  (dry run: nothing uploaded, nothing recorded)" ;;
+  one)
+    [[ "${2:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "usage: soc-harvest one YYYY-MM-DD"; exit 1; }
+    [ -f "$S/done/$2" ] && { echo "$2 already archived: $(cat "$S/done/$2")"; exit 0; }
+    if [ ! -f "$S/outbox/$2.parts" ]; then
+      try_build "$2" "$S/outbox"; [ $BRC = 0 ] || { [ $BRC = 3 ] && exit 0; say "$2: build FAILED"; exit 1; }
+    fi
+    say "$2: $(cat "$S/outbox/$2.summary")"
+    upload "$2" && say "$2: archived in both clouds" ;;
+  run)
+    d=$FIRST_DAY; y=$(date -d yesterday +%F); n=0; fail=0
+    while [[ ! "$d" > "$y" ]]; do
+      if [ ! -f "$S/done/$d" ]; then
+        if [ ! -f "$S/outbox/$d.parts" ]; then
+          try_build "$d" "$S/outbox"
+          [ $BRC = 0 ] || { [ $BRC = 3 ] || { fail=1; say "$d: build FAILED - stopped here, retried next run"; }; break; }
+        fi
+        say "$d: $(cat "$S/outbox/$d.summary")"
+        upload "$d" && n=$((n + 1)) || fail=1
+      fi
+      d=$(date -d "$d +1 day" +%F)
+    done
+    say "run finished: $n day(s) archived$( [ $fail = 1 ] && echo ', some uploads FAILED (retried next run)')"
+    status | sed 's/^/  /'
+    [ $fail = 0 ] ;;
+  status) status ;;
+  *) sed -n '2,10p' "$0"; exit 1 ;;
+esac
