@@ -13,9 +13,15 @@ variable "archive_bucket_name" {
 }
 
 variable "archive_retention_days" {
-  description = "Objects can't be deleted or changed for this many days after upload. The rule stays UNLOCKED (removable) until step H-6."
+  description = "Objects can't be deleted or changed for this many days after upload (locked from archive_lock_at)."
   type        = number
   default     = 730
+}
+
+variable "archive_lock_at" {
+  description = "When the retention rule becomes permanent (RFC 3339, at least 14 days after apply)"
+  type        = string
+  default     = "2026-12-22T00:00:00Z"
 }
 
 data "oci_objectstorage_namespace" "ns" {
@@ -38,8 +44,9 @@ resource "oci_objectstorage_bucket" "archive" {
       time_amount = var.archive_retention_days
       time_unit   = "DAYS"
     }
-    # time_rule_locked is deliberately NOT set. Locking happens only in step H-6:
-    # after a 14-day delay it becomes permanent and can only ever be extended.
+    # Step H-6: locked. Until this date the rule can still be removed (Oracle's 14-day safety window);
+    # from then on it is permanent and can only ever be extended. Must be >= 14 days after `apply`.
+    time_rule_locked = var.archive_lock_at
   }
 
   lifecycle {

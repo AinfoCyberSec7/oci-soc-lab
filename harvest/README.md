@@ -24,7 +24,9 @@ which makes the methodology section of a paper reproducible.
 - **Write-only uploads.** Oracle: core-arm's instance principal may only create and list objects in one
   bucket (no read, overwrite, delete, no key on disk). Backblaze: a key with **only** `writeFiles` on one
   bucket (created via the API, see `b2-mint-key.py`; the console's "Write Only" preset also allows deletes).
-- **Immutable.** Oracle retention rule and Backblaze Object Lock.
+- **Immutable for 730 days per file.** Oracle: a locked retention rule (permanent, can only be extended).
+  Backblaze: Object Lock in governance mode (the upload key can never delete; only the master key,
+  used deliberately, could, e.g. for a legal data-removal request). `b2-lock.py` sets it.
 - **Least privilege on core-arm.** User `socarchive` (no login, no sudo) reads the pulled logs, a read-only
   Elastic API key reads three indices (denied raw events), systemd sandbox, `Nice=19`, `CPUQuota=50%`,
   `MemoryMax=512M`.
@@ -41,6 +43,7 @@ which makes the methodology section of a paper reproducible.
 | `es_export.py`, `b2_upload.py` | core-arm | Elastic export, Backblaze upload (stdlib only) |
 | `hp-pack` | honeypot | the forced command that packs + encrypts |
 | `b2-mint-key.py` | Mac | create the writeFiles-only Backblaze key |
+| `b2-lock.py` | Mac | Backblaze Object Lock (governance, 730 days) for the bucket and existing files |
 | `h4-safety-check.sh` | Mac | read-only proof that nothing else changed |
 | `h5-restore-test.sh` | Mac | restore one day and verify every file |
 

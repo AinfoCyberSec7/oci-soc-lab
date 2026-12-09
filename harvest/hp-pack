@@ -22,7 +22,8 @@ L=$(mktemp); trap 'rm -f "$L"' EXIT
 n=0; m=0
 while IFS= read -r h; do
   [[ "$h" =~ ^[0-9a-f]{64}$ ]] || { echo "bad-name" >&2; exit 3; }
-  if [ -f "$BASE/$KIND/$h" ]; then printf '%s\0' "$h" >> "$L"; n=$((n + 1))
+  if [ -f "$BASE/$KIND/$h" ] && [ -r "$BASE/$KIND/$h" ]; then printf '%s\0' "$h" >> "$L"; n=$((n + 1))
+  elif [ -f "$BASE/$KIND/$h" ]; then echo "unreadable $h" >&2; m=$((m + 1))   # reported, packed on a later day
   else echo "missing $h" >&2; m=$((m + 1)); fi
   [ $((n + m)) -le 50000 ] || { echo "too-many" >&2; exit 3; }
 done

@@ -10,8 +10,8 @@ NAME=AinfoCyberSec7
 MAIL=190095668+AinfoCyberSec7@users.noreply.github.com
 FILES=(archive.tf harvest/README.md harvest/h1-measure.sh harvest/h4-setup.sh harvest/soc-harvest
        harvest/es_export.py harvest/b2_upload.py harvest/hp-pack harvest/b2-mint-key.py
-       harvest/h4-safety-check.sh harvest/h5-restore-test.sh harvest/commit-harvest.sh)
-MSG="Research archive: daily encrypted harvest to Oracle + Backblaze"
+       harvest/h4-safety-check.sh harvest/h5-restore-test.sh harvest/b2-lock.py harvest/commit-harvest.sh)
+MSG=${MSG:-"Research archive: daily encrypted harvest to Oracle + Backblaze"}
 fail=0; bad() { echo "   STOP: $*"; fail=1; }
 
 echo "== 1/4 files"

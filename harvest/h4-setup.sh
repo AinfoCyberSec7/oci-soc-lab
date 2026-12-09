@@ -7,6 +7,7 @@
 #   bash harvest/h4-setup.sh enable       5. daily timer at 00:20 UTC + start the backfill of every day so far
 #   bash harvest/h4-setup.sh status       any time: days archived, space used, last run
 #   bash harvest/h4-setup.sh update       push changed programs (hp-pack, harvest scripts); keys and config untouched
+#   bash harvest/h4-setup.sh aclfix       honeypot timer: packer read access on new owner-only Cowrie files
 # Prints no secrets and no attacker data; the Backblaze key goes from your keyboard to core-arm only.
 set -euo pipefail
 cd "$(dirname "$0")/.." || exit 1
@@ -188,6 +189,48 @@ update)   # push changed programs only (hp-pack to the honeypot, harvest program
   echo "   honeypot hp-pack  $(ssh lab-hp 'sha256sum /usr/local/sbin/hp-pack' | cut -c1-16)  (local $(shasum -a 256 harvest/hp-pack | cut -c1-16))"
   echo "   core-arm          $(ssh lab-core 'cd /opt/soc-archive/bin && sha256sum soc-harvest es_export.py b2_upload.py' | awk '{printf "%s %s  ", $2, substr($1,1,16)}')"
   echo "UPDATE DONE" ;;
+aclfix)   # honeypot: Cowrie creates some samples owner-only (0600); a root job grants the packer READ on them
+  ssh lab-hp 'sudo bash -s' <<'EOF'
+set -euo pipefail
+trap 'echo "   STOPPED at remote line $LINENO (exit $?)" >&2' ERR
+cd /    # checks below run as archpack, which cannot enter the login user's home
+cat > /etc/systemd/system/hp-pack-acl.service <<'U'
+[Unit]
+Description=Let the archive packer read new Cowrie recordings and samples (read-only, packer account only)
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/find /srv/cowrie/var/lib/cowrie/tty /srv/cowrie/var/lib/cowrie/downloads -maxdepth 1 -type f -regextype egrep -regex .*/[0-9a-f]{64} ! -perm -040 -exec /usr/bin/setfacl -m u:archpack:r,m::r {} +
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/cowrie/var/lib/cowrie/tty /srv/cowrie/var/lib/cowrie/downloads
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+CapabilityBoundingSet=CAP_FOWNER CAP_DAC_READ_SEARCH
+U
+cat > /etc/systemd/system/hp-pack-acl.timer <<'U'
+[Unit]
+Description=Every 10 minutes: packer read access on new Cowrie files
+[Timer]
+OnBootSec=2min
+OnCalendar=*:0/10
+Persistent=true
+[Install]
+WantedBy=timers.target
+U
+systemctl daemon-reload
+systemctl enable --now hp-pack-acl.timer >/dev/null
+systemctl start hp-pack-acl.service
+B=/srv/cowrie/var/lib/cowrie
+for k in tty downloads; do
+  n=$(find $B/$k -maxdepth 1 -type f -regextype egrep -regex '.*/[0-9a-f]{64}' | wc -l)
+  bad=$(sudo -u archpack find $B/$k -maxdepth 1 -type f -regextype egrep -regex '.*/[0-9a-f]{64}' ! -readable 2>/dev/null | wc -l)
+  echo "   $k: $n files, NOT readable by the packer: $bad"
+done
+echo "   others still locked out of recordings folder: $(getfacl -cp $B/tty | grep -c '^other::---')"
+echo "   timer: $(systemctl is-active hp-pack-acl.timer), last run $(systemctl show hp-pack-acl.service -p Result --value)"
+EOF
+  echo "ACLFIX DONE" ;;
 dry) day_arg "${2:-}" dry; ssh lab-core "$asarch /opt/soc-archive/bin/soc-harvest dry $2" ;;
 one) day_arg "${2:-}" one; ssh lab-core "$asarch /opt/soc-archive/bin/soc-harvest one $2" ;;
 

@@ -76,8 +76,11 @@ build() {
   for kind in tty downloads; do
     list=$W/tty.list; [ $kind = downloads ] && list=$W/samples.new
     [ -s "$list" ] || continue
-    hp "pack $kind" < "$list" > "$W/$kind.tar.zst.age" 2> "$W/$kind.err"
-    grep -oE '^missing [0-9a-f]{64}$' "$W/$kind.err" | cut -d' ' -f2 > "$W/$kind.missing" || true
+    if ! hp "pack $kind" < "$list" > "$W/$kind.tar.zst.age" 2> "$W/$kind.err"; then
+      echo "honeypot pack $kind failed: $(grep -v '^missing ' "$W/$kind.err" | head -c 300 | tr '\n' ' ')" >&2; return 1
+    fi
+    grep -oE '^(missing|unreadable) [0-9a-f]{64}$' "$W/$kind.err" | cut -d' ' -f2 > "$W/$kind.missing" || true
+    grep -q '^unreadable ' "$W/$kind.err" && echo "$d: $(grep -c '^unreadable ' "$W/$kind.err") $kind file(s) not readable on the honeypot yet - retried when seen again" >&2
     bulk+=("$kind.tar.zst.age")
   done
 
@@ -200,7 +203,11 @@ case "${1:-run}" in
       if [ ! -f "$S/done/$d" ]; then
         if [ ! -f "$S/outbox/$d.parts" ]; then
           try_build "$d" "$S/outbox"
-          [ $BRC = 0 ] || { [ $BRC = 3 ] || { fail=1; say "$d: build FAILED - stopped here, retried next run"; }; break; }
+          if [ $BRC = 3 ]; then break; fi            # not ready yet: later days are not ready either
+          if [ $BRC != 0 ]; then                     # a broken day never blocks the days after it
+            fail=1; say "$d: build FAILED (reason above) - retried next run, continuing with the next day"
+            d=$(date -d "$d +1 day" +%F); continue
+          fi
         fi
         say "$d: $(cat "$S/outbox/$d.summary")"
         upload "$d" && n=$((n + 1)) || fail=1
